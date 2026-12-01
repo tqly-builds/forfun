@@ -23,7 +23,8 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
-      - run: python -m lib.runner --shard ${{ matrix.shard }} --shards 8 --minutes 330 --out out
+      - run: git clone -q --depth 1 --branch data "https://github.com/${{ github.repository }}.git" prev || mkdir -p prev
+      - run: python -m lib.runner --shard ${{ matrix.shard }} --shards 8 --minutes 330 --out out --prev prev
       - uses: actions/upload-artifact@v4
         with:
           name: shard-${{ matrix.shard }}
@@ -49,9 +50,10 @@ jobs:
           python3 -c "
           import glob, gzip, json, sys
           b = [x for f in glob.glob('parts/*.json.gz') for x in json.load(gzip.open(f))['boards']]
-          ok = sum(1 for x in b if x['ok'])
-          print(ok, 'of', len(b), 'boards ok')
-          sys.exit(0 if b and ok >= 0.3 * len(b) else 1)
+          live = [x for x in b if x.get('e') != 'gone']
+          ok = sum(1 for x in live if x['ok'])
+          print(ok, 'of', len(live), 'live boards ok;', len(b) - len(live), 'gone')
+          sys.exit(0 if live and ok >= 0.3 * len(live) else 1)
           "
           cd /tmp/pub
           git init -q -b data

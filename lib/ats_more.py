@@ -10,8 +10,17 @@ from urllib.parse import unquote
 import httpx
 from .ats import ADAPTERS, BoardGone, RawJob, _date, _get
 MAX_JOBS = 3000
-RETRIES_429 = 3
-RETRY_SLEEP = 2.0
+RETRIES_429 = 4
+RETRY_SLEEP = 5.0
+PAGE_PAUSE = 1.0
+
+async def _with_429_retry(send):
+    for attempt in range(RETRIES_429 + 1):
+        r = await send()
+        if r.status_code != 429 or attempt == RETRIES_429:
+            return r
+        await asyncio.sleep(RETRY_SLEEP * (attempt + 1) + random.uniform(0, 1))
+    return r
 
 class Blocked(Exception):
     pass
@@ -68,12 +77,11 @@ class Workday:
         headers = {'Accept': 'application/json', 'Content-Type': 'application/json', 'Origin': base, 'Referer': f'{base}/{site}'}
         out, offset, total = ([], 0, None)
         while offset < min(limit, MAX_JOBS):
-            for attempt in range(RETRIES_429 + 1):
-                r = await client.post(api, json={'appliedFacets': {}, 'limit': Workday.PAGE, 'offset': offset, 'searchText': ''}, headers=headers)
-                if r.status_code != 429 or attempt == RETRIES_429:
-                    break
-                await asyncio.sleep(RETRY_SLEEP * (attempt + 1) + random.uniform(0, 1))
-            if r.status_code == 404:
+            if offset and PAGE_PAUSE:
+                await asyncio.sleep(PAGE_PAUSE)
+            body = {'appliedFacets': {}, 'limit': Workday.PAGE, 'offset': offset, 'searchText': ''}
+            r = await _with_429_retry(lambda: client.post(api, json=body, headers=headers))
+            if r.status_code in (404, 422):
                 raise BoardGone(api)
             if r.status_code in (403, 429, 503) or r.headers.get('cf-mitigated') == 'challenge':
                 raise Blocked(f'{api}: HTTP {r.status_code} (anti-bot challenge)')
@@ -81,8 +89,6 @@ class Workday:
             data = r.json()
             if total is None:
                 total = data.get('total', 0)
-            elif data.get('total', 0) != total:
-                raise Blocked(f'{api}: inconsistent total while paging')
             postings = data.get('jobPostings') or []
             for j in postings:
                 path = j.get('externalPath') or ''
@@ -170,7 +176,13 @@ class Paylocity:
 
     @staticmethod
     async def fetch(client, slug):
-        r = await _get_text(client, f'https://recruiting.paylocity.com/recruiting/jobs/All/{slug}/')
+        url = f'https://recruiting.paylocity.com/recruiting/jobs/All/{slug}/'
+        r = await _with_429_retry(lambda: client.get(url))
+        if r.status_code == 404:
+            raise BoardGone(url)
+        if r.status_code == 429:
+            raise Blocked(f'paylocity {slug}: HTTP 429 (rate limited)')
+        r.raise_for_status()
         m = _PAGEDATA.search(r.text)
         if not m:
             raise Blocked(f'paylocity {slug}: job data not found in page (blocked or layout changed)')
