@@ -1,0 +1,54 @@
+name: refresh
+on:
+  schedule:
+    - cron: "41 7 * * 0,3"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: refresh
+  cancel-in-progress: false
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m lib.runner --shard ${{ matrix.shard }} --shards 8 --minutes 330 --out out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: out/
+          retention-days: 3
+  publish:
+    needs: fetch
+    if: always() && needs.fetch.result != 'cancelled'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+          pattern: shard-*
+          merge-multiple: true
+      - run: |
+          mkdir -p /tmp/pub
+          if git clone -q --depth 1 --branch data "https://github.com/${{ github.repository }}.git" /tmp/prev; then
+            cp /tmp/prev/*.json.gz /tmp/pub/ 2>/dev/null || true
+          fi
+          cp parts/*.json.gz /tmp/pub/
+          ls -la /tmp/pub
+          cd /tmp/pub
+          git init -q -b data
+          git config user.name "bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add -A && git commit -qm "refresh $(date -u +%FT%TZ)"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data

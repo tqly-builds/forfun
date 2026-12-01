@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import glob
+import gzip
+import json
+import os
+import time
+import zlib
+from collections import defaultdict
+from datetime import datetime, timezone
+
+import httpx
+
+from .ats import ADAPTERS, BoardGone
+from .classify import eligibility_flags
+
+UA = "Mozilla/5.0 (compatible; feed-refresh/1.0)"
+LIMITS = {"workday": 3, "paylocity": 3}
+DEFAULT_LIMIT = 8
+
+
+def load_boards(lists_dir):
+    boards = set()
+    for fp in sorted(glob.glob(os.path.join(lists_dir, "*.json"))):
+        with open(fp, encoding="utf-8") as f:
+            data = json.load(f)
+        name = os.path.basename(fp)[:-5]
+        if isinstance(data, dict):
+            for ats_name, slugs in data.items():
+                if ats_name in ADAPTERS:
+                    boards.update((ats_name, s) for s in slugs)
+        elif name in ADAPTERS:
+            for row in data:
+                slug = row.get("guid") if isinstance(row, dict) else row
+                if slug:
+                    boards.add((name, slug))
+    return sorted(boards)
+
+
+def shard_of(board, n):
+    return zlib.crc32(f"{board[0]}|{board[1]}".encode()) % n
+
+
+def pack(job):
+    scanned, flags, note = False, "", ""
+    if job.desc_flags is not None:
+        scanned, flags, note = True, job.desc_flags, job.flag_note or ""
+    elif job.description is not None:
+        found, note = eligibility_flags(job.description)
+        scanned, flags = True, ",".join(sorted(found))
+    out = {"i": job.job_id, "t": job.title, "u": job.url, "l": job.location, "dp": job.department,
+           "p": job.posted_at, "r": int(bool(job.remote)), "c": job.country_code}
+    out = {k: v for k, v in out.items() if v not in (None, "", 0) or k in ("i", "t", "u")}
+    if scanned:
+        out["f"] = flags
+        if note:
+            out["n"] = note
+    return out
+
+
+async def run(boards, deadline, transport=None):
+    sems = defaultdict(lambda: asyncio.Semaphore(DEFAULT_LIMIT))
+    for ats_name, n in LIMITS.items():
+        sems[ats_name] = asyncio.Semaphore(n)
+    results = []
+    queue = asyncio.Queue()
+    for b in boards:
+        queue.put_nowait(b)
+
+    async with httpx.AsyncClient(timeout=45, headers={"User-Agent": UA}, follow_redirects=True,
+                                 http2=transport is None, transport=transport) as client:
+        async def worker():
+            while True:
+                try:
+                    ats_name, slug = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                if time.monotonic() > deadline:
+                    results.append({"a": ats_name, "s": slug, "ok": False, "e": "deadline"})
+                    continue
+                async with sems[ats_name]:
+                    try:
+                        jobs = await ADAPTERS[ats_name].fetch(client, slug)
+                        results.append({"a": ats_name, "s": slug, "ok": True, "jobs": [pack(j) for j in jobs]})
+                    except BoardGone:
+                        results.append({"a": ats_name, "s": slug, "ok": False, "e": "gone"})
+                    except Exception as e:
+                        results.append({"a": ats_name, "s": slug, "ok": False, "e": f"{type(e).__name__}: {e}"[:200]})
+
+        await asyncio.gather(*(worker() for _ in range(40)))
+    return results
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--lists", default="lists")
+    p.add_argument("--out", default="out")
+    p.add_argument("--shard", type=int, default=0)
+    p.add_argument("--shards", type=int, default=1)
+    p.add_argument("--minutes", type=float, default=320)
+    a = p.parse_args(argv)
+    boards = [b for b in load_boards(a.lists) if shard_of(b, a.shards) == a.shard]
+    results = asyncio.run(run(boards, time.monotonic() + a.minutes * 60))
+    os.makedirs(a.out, exist_ok=True)
+    payload = {"generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(), "shard": a.shard,
+               "shards": a.shards, "boards": results}
+    with gzip.open(os.path.join(a.out, f"shard-{a.shard}.json.gz"), "wt", encoding="utf-8") as f:
+        json.dump(payload, f, separators=(",", ":"), ensure_ascii=False)
+    ok = sum(1 for r in results if r["ok"])
+    print(json.dumps({"shard": a.shard, "boards": len(results), "ok": ok, "jobs": sum(len(r.get("jobs", [])) for r in results)}))
+
+
+if __name__ == "__main__":
+    main()
