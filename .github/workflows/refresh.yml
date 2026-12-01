@@ -46,9 +46,27 @@ jobs:
           fi
           cp parts/*.json.gz /tmp/pub/
           ls -la /tmp/pub
+          python3 -c "
+          import glob, gzip, json, sys
+          b = [x for f in glob.glob('parts/*.json.gz') for x in json.load(gzip.open(f))['boards']]
+          ok = sum(1 for x in b if x['ok'])
+          print(ok, 'of', len(b), 'boards ok')
+          sys.exit(0 if b and ok >= 0.3 * len(b) else 1)
+          "
           cd /tmp/pub
           git init -q -b data
           git config user.name "bot"
           git config user.email "bot@users.noreply.github.com"
           git add -A && git commit -qm "refresh $(date -u +%FT%TZ)"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data
+  notify:
+    needs: [fetch, publish]
+    if: always() && (needs.fetch.result == 'failure' || needs.publish.result == 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$WEBHOOK" ] || exit 0
+          curl -fsS -H "Content-Type: application/json" -d "{\"content\":\"refresh failed: $RUN\"}" "$WEBHOOK" || true

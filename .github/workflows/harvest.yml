@@ -1,0 +1,38 @@
+name: harvest
+on:
+  schedule:
+    - cron: "17 3 * * 5"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: harvest
+  cancel-in-progress: false
+jobs:
+  harvest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m lib.harvest --minutes 300 --crawls 3
+      - if: always()
+        run: |
+          git config user.name "bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add lists/cc_tenants.json state/cc.json
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -qm "update lists"
+          for i in 1 2 3; do git pull -q --rebase origin main && git push -q origin HEAD:main && exit 0; sleep 5; done
+          exit 1
+      - if: failure()
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$WEBHOOK" ] || exit 0
+          curl -fsS -H "Content-Type: application/json" -d "{\"content\":\"harvest failed: $RUN\"}" "$WEBHOOK" || true
