@@ -17,7 +17,9 @@ from .ats import ADAPTERS, BoardGone
 from .classify import eligibility_flags
 
 UA = "Mozilla/5.0 (compatible; feed-refresh/1.0)"
-LIMITS = {"workday": 1, "paylocity": 1}
+LIMITS = {"workday": 3, "paylocity": 1}
+PER_HOST = {"workday": 1}
+BOARD_MAX_SECONDS = 900
 PAUSE = {"workday": 1.5, "paylocity": 1.5}
 DEFAULT_LIMIT = 8
 GONE_SKIP_AFTER = 3
@@ -60,6 +62,13 @@ def gone_entry(ats_name, slug, g, sk=0):
     return {"a": ats_name, "s": slug, "ok": False, "e": "gone", "g": g, **({"sk": sk} if sk else {})}
 
 
+def host_key(ats_name, slug):
+    if ats_name in PER_HOST:
+        parts = slug.split("|")
+        return f"{ats_name}|{parts[1] if len(parts) > 1 else ''}"
+    return None
+
+
 def shard_of(board, n):
     return zlib.crc32(f"{board[0]}|{board[1]}".encode()) % n
 
@@ -82,45 +91,59 @@ def pack(job):
 
 
 async def run(boards, deadline, transport=None, prev=None, sleep=asyncio.sleep):
-    sems = defaultdict(lambda: asyncio.Semaphore(DEFAULT_LIMIT))
-    for ats_name, n in LIMITS.items():
-        sems[ats_name] = asyncio.Semaphore(n)
+    caps = {ats_name: asyncio.Semaphore(n) for ats_name, n in LIMITS.items()}
     prev = prev or {}
     results = []
-    queue = asyncio.Queue()
+    groups = defaultdict(list)
     for b in boards:
         p = prev.get(b) or {}
         g, sk = int(p.get("g", 0)), int(p.get("sk", 0))
         if p.get("e") == "gone" and g >= GONE_SKIP_AFTER and sk + 1 < GONE_RECHECK_EVERY:
             results.append(gone_entry(b[0], b[1], g, sk + 1))
             continue
-        queue.put_nowait(b)
+        groups[host_key(*b) or b[0]].append(b)
 
     async with httpx.AsyncClient(timeout=45, headers={"User-Agent": UA}, follow_redirects=True,
                                  http2=transport is None, transport=transport) as client:
-        async def worker():
-            while True:
-                try:
-                    ats_name, slug = queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
-                if time.monotonic() > deadline:
-                    results.append({"a": ats_name, "s": slug, "ok": False, "e": "deadline"})
-                    continue
-                async with sems[ats_name]:
-                    try:
-                        jobs = await ADAPTERS[ats_name].fetch(client, slug)
-                        results.append({"a": ats_name, "s": slug, "ok": True, "jobs": [pack(j) for j in jobs]})
-                    except BoardGone:
-                        p = prev.get((ats_name, slug)) or {}
-                        g = int(p.get("g", 1 if p.get("e") == "gone" else 0)) + 1
-                        results.append(gone_entry(ats_name, slug, g))
-                    except Exception as e:
-                        results.append({"a": ats_name, "s": slug, "ok": False, "e": f"{type(e).__name__}: {e}"[:200]})
-                    if PAUSE.get(ats_name):
-                        await sleep(PAUSE[ats_name])
+        async def one(ats_name, slug):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                results.append({"a": ats_name, "s": slug, "ok": False, "e": "deadline"})
+                return
+            try:
+                jobs = await asyncio.wait_for(ADAPTERS[ats_name].fetch(client, slug), min(left, BOARD_MAX_SECONDS))
+                results.append({"a": ats_name, "s": slug, "ok": True, "jobs": [pack(j) for j in jobs]})
+            except BoardGone:
+                p = prev.get((ats_name, slug)) or {}
+                g = int(p.get("g", 1 if p.get("e") == "gone" else 0)) + 1
+                results.append(gone_entry(ats_name, slug, g))
+            except asyncio.TimeoutError:
+                e = "deadline" if time.monotonic() >= deadline else "TimeoutError: board took too long"
+                results.append({"a": ats_name, "s": slug, "ok": False, "e": e})
+            except Exception as e:
+                results.append({"a": ats_name, "s": slug, "ok": False, "e": f"{type(e).__name__}: {e}"[:200]})
 
-        await asyncio.gather(*(worker() for _ in range(40)))
+        async def worker(queue):
+            while not queue.empty():
+                ats_name, slug = queue.get_nowait()
+                cap = caps.get(ats_name)
+                if cap:
+                    async with cap:
+                        await one(ats_name, slug)
+                else:
+                    await one(ats_name, slug)
+                if PAUSE.get(ats_name) and time.monotonic() < deadline:
+                    await sleep(PAUSE[ats_name])
+
+        tasks = []
+        for key, items in groups.items():
+            ats_name = items[0][0]
+            queue = asyncio.Queue()
+            for b in items:
+                queue.put_nowait(b)
+            n = PER_HOST[ats_name] if key != ats_name else LIMITS.get(ats_name, DEFAULT_LIMIT)
+            tasks += [worker(queue) for _ in range(n)]
+        await asyncio.gather(*tasks)
     return results
 
 
