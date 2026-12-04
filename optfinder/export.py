@@ -6,7 +6,7 @@ import sqlite3
 from datetime import date
 import re
 from .classify import fingerprint, is_web_url
-from .db import now
+from .db import now, ts
 log = logging.getLogger('export')
 MAX_AGE_DAYS = 90
 REPOST_GAP_DAYS = 14
@@ -93,6 +93,11 @@ def export(conn: sqlite3.Connection, out_dir: str, include_senior: bool=False, m
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, 'jobs.json'), 'w', encoding='utf-8') as f:
         json.dump(payload, f, separators=(',', ':'), ensure_ascii=False)
+    fresh = ts(-14)
+    wd = conn.execute("SELECT b.slug, e.name, e.size_rank, e.states, b.last_ok_at FROM boards b JOIN employers e ON e.id = b.employer_id\n            WHERE b.ats = 'workday' AND b.active = 1 AND e.everify = 1 ORDER BY e.size_rank DESC, e.name").fetchall()
+    boards = [{'s': r['slug'], 'n': r['name'], 'sz': r['size_rank'], 'st': r['states'] or '', 'ok': 1 if r['last_ok_at'] and r['last_ok_at'] > fresh else 0} for r in wd]
+    with open(os.path.join(out_dir, 'boards.json'), 'w', encoding='utf-8') as f:
+        json.dump({'generated_at': payload['generated_at'], 'ats': 'workday', 'boards': boards}, f, separators=(',', ':'), ensure_ascii=False)
     stats = {'generated_at': payload['generated_at'], 'jobs': len(jobs), 'hidden_jobs': hidden, 'merged_cross_posts': merged_count, 'max_age_days': max_age_days, 'no_sponsorship_jobs': sum((1 for j in jobs if j.get('ns'))), 'employers_with_jobs': len(employers), 'employers_total': conn.execute('SELECT COUNT(*) FROM employers').fetchone()[0], 'boards_active': conn.execute('SELECT COUNT(*) FROM boards WHERE active=1').fetchone()[0], 'employers_by_status': dict(conn.execute('SELECT status, COUNT(*) FROM employers GROUP BY 1').fetchall())}
     with open(os.path.join(out_dir, 'stats.json'), 'w', encoding='utf-8') as f:
         json.dump(stats, f, indent=1)
