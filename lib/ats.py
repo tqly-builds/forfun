@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import httpx
@@ -29,9 +30,21 @@ def _iso_from_ms(ms) -> str | None:
 
 def _date(s) -> str | None:
     return s[:10] if isinstance(s, str) and len(s) >= 10 else None
+TRANSIENT_RETRIES = 2
+TRANSIENT_SLEEP = 1.0
+TRANSIENT_STATUS = (429, 502, 503, 504)
 
 async def _get(client: httpx.AsyncClient, url: str, **params):
-    r = await client.get(url, params=params or None)
+    for attempt in range(TRANSIENT_RETRIES + 1):
+        try:
+            r = await client.get(url, params=params or None)
+        except httpx.TransportError:
+            if attempt == TRANSIENT_RETRIES:
+                raise
+        else:
+            if r.status_code not in TRANSIENT_STATUS or attempt == TRANSIENT_RETRIES:
+                break
+        await asyncio.sleep(TRANSIENT_SLEEP * (attempt + 1))
     if r.status_code == 404:
         raise BoardGone(url)
     r.raise_for_status()
