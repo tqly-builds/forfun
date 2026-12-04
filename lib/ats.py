@@ -58,10 +58,10 @@ class Greenhouse:
 
     @staticmethod
     async def fetch(client, slug):
-        data = await _get(client, f'https://boards-api.greenhouse.io/v1/boards/{slug}/jobs')
+        data = await _get(client, f'https://boards-api.greenhouse.io/v1/boards/{slug}/jobs', content='true')
         out = []
         for j in data.get('jobs', []):
-            out.append(RawJob(job_id=str(j['id']), title=j.get('title', '').strip(), url=j.get('absolute_url', ''), location=(j.get('location') or {}).get('name', '') or '', posted_at=_date(j.get('first_published') or j.get('updated_at'))))
+            out.append(RawJob(job_id=str(j['id']), title=j.get('title', '').strip(), url=j.get('absolute_url', ''), location=(j.get('location') or {}).get('name', '') or '', posted_at=_date(j.get('first_published') or j.get('updated_at')), description=html_to_text(j['content']) if j.get('content') else None))
         return out
 
     @staticmethod
@@ -168,13 +168,14 @@ class Workable:
 
     @staticmethod
     async def fetch(client, slug):
-        data = await _get(client, f'https://apply.workable.com/api/v1/widget/accounts/{slug}')
+        data = await _get(client, f'https://apply.workable.com/api/v1/widget/accounts/{slug}', details='true')
         out = []
         for j in data.get('jobs', []):
+            text = ' '.join((j.get(k) or '' for k in ('description', 'requirements', 'benefits'))).strip()
             locs = j.get('locations') or [{'city': j.get('city'), 'region': j.get('state'), 'countryCode': j.get('country')}]
             loc_s = ' / '.join((', '.join((p for p in (l.get('city'), l.get('region'), l.get('countryCode')) if p)) for l in locs))
             ccs = {(l.get('countryCode') or '').upper() for l in locs} - {''}
-            out.append(RawJob(job_id=j.get('shortcode') or j.get('url', ''), title=j.get('title', '').strip(), url=j.get('url') or j.get('shortlink') or '', location=loc_s, department=j.get('department') or '', posted_at=_date(j.get('published_on') or j.get('created_at')), remote=bool(j.get('telecommuting')), country_code='US' if 'US' in ccs else next(iter(ccs)) if ccs else None))
+            out.append(RawJob(job_id=j.get('shortcode') or j.get('url', ''), title=j.get('title', '').strip(), url=j.get('url') or j.get('shortlink') or '', location=loc_s, department=j.get('department') or '', posted_at=_date(j.get('published_on') or j.get('created_at')), remote=bool(j.get('telecommuting')), country_code='US' if 'US' in ccs else next(iter(ccs)) if ccs else None, description=html_to_text(text) if text else None))
         return out
 
     @staticmethod

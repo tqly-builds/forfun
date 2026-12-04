@@ -9,7 +9,7 @@ import os
 import time
 import zlib
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
@@ -24,6 +24,7 @@ PAUSE = {"workday": 1.5, "paylocity": 1.5}
 DEFAULT_LIMIT = 8
 GONE_SKIP_AFTER = 3
 GONE_RECHECK_EVERY = 8
+CARRY_DAYS = 28
 
 
 def load_boards(lists_dir):
@@ -51,8 +52,12 @@ def load_prev(path):
     for fp in glob.glob(os.path.join(path, "shard-*.json.gz")):
         try:
             with gzip.open(fp, "rt", encoding="utf-8") as f:
-                for b in json.load(f)["boards"]:
-                    prev[(b["a"], b["s"])] = b
+                data = json.load(f)
+            made = str(data.get("generated_at") or "")[:10]
+            for b in data["boards"]:
+                if b.get("ok") and not b.get("at") and made:
+                    b["at"] = made
+                prev[(b["a"], b["s"])] = b
         except (OSError, ValueError, KeyError):
             continue
     return prev
@@ -90,10 +95,19 @@ def pack(job):
     return out
 
 
-async def run(boards, deadline, transport=None, prev=None, sleep=asyncio.sleep):
+async def run(boards, deadline, transport=None, prev=None, sleep=asyncio.sleep, today=None):
     caps = {ats_name: asyncio.Semaphore(n) for ats_name, n in LIMITS.items()}
     prev = prev or {}
     results = []
+    today = today or datetime.now(timezone.utc).date().isoformat()
+    oldest = (date.fromisoformat(today) - timedelta(days=CARRY_DAYS)).isoformat()
+
+    def failed(ats_name, slug, e):
+        p = prev.get((ats_name, slug)) or {}
+        if p.get("ok") and p.get("jobs") and str(p.get("at") or "") >= oldest:
+            results.append({"a": ats_name, "s": slug, "ok": True, "jobs": p["jobs"], "at": p["at"], "old": 1})
+        else:
+            results.append({"a": ats_name, "s": slug, "ok": False, "e": e})
     groups = defaultdict(list)
     for b in boards:
         p = prev.get(b) or {}
@@ -108,20 +122,20 @@ async def run(boards, deadline, transport=None, prev=None, sleep=asyncio.sleep):
         async def one(ats_name, slug):
             left = deadline - time.monotonic()
             if left <= 0:
-                results.append({"a": ats_name, "s": slug, "ok": False, "e": "deadline"})
+                failed(ats_name, slug, "deadline")
                 return
             try:
                 jobs = await asyncio.wait_for(ADAPTERS[ats_name].fetch(client, slug), min(left, BOARD_MAX_SECONDS))
-                results.append({"a": ats_name, "s": slug, "ok": True, "jobs": [pack(j) for j in jobs]})
+                results.append({"a": ats_name, "s": slug, "ok": True, "jobs": [pack(j) for j in jobs], "at": today})
             except BoardGone:
                 p = prev.get((ats_name, slug)) or {}
                 g = int(p.get("g", 1 if p.get("e") == "gone" else 0)) + 1
                 results.append(gone_entry(ats_name, slug, g))
             except asyncio.TimeoutError:
                 e = "deadline" if time.monotonic() >= deadline else "TimeoutError: board took too long"
-                results.append({"a": ats_name, "s": slug, "ok": False, "e": e})
+                failed(ats_name, slug, e)
             except Exception as e:
-                results.append({"a": ats_name, "s": slug, "ok": False, "e": f"{type(e).__name__}: {e}"[:200]})
+                failed(ats_name, slug, f"{type(e).__name__}: {e}"[:200])
 
         async def worker(queue):
             while not queue.empty():
