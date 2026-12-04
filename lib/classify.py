@@ -16,16 +16,16 @@ LEVEL_MID = 'unspecified'
 LEVEL_SENIOR = 'senior'
 _INTERN = re.compile('\\b(intern|interns|internship|co-?op|summer (analyst|associate)|apprentice(ship)?)\\b', re.I)
 _ENTRY = re.compile('\\b(new ?grad(uate)?|graduate|university|campus|entry[- ]level|early[- ]career|junior|jr\\.?|trainee|fellow(ship)?|associate (software|engineer|data|analyst|developer|scientist)|level (i|1)|(engineer|developer|analyst|scientist|designer|specialist|accountant|technician) (i|1))\\b', re.I)
-_SENIOR = re.compile('\\b(senior|sr\\.?|staff|principal|lead|manager|director|head|vp|vice president|chief|architect|president|partner|distinguished|fellow engineer|ii|iii|iv|v|2|3|4|5)\\b', re.I)
+_SENIOR = re.compile('\\b(senior|sr\\.?|principal|lead|manager|director|head|vp|vice president|chief|architect|president|partner|distinguished|fellow engineer|iv|v|4|5)\\b', re.I)
 
 def level(title: str) -> str:
     t = title or ''
     if _INTERN.search(t):
         return LEVEL_INTERN
-    if _ENTRY.search(t):
-        return LEVEL_ENTRY
     if _SENIOR.search(t):
         return LEVEL_SENIOR
+    if _ENTRY.search(t):
+        return LEVEL_ENTRY
     return LEVEL_MID
 US_STATES = {'AL': 'alabama', 'AK': 'alaska', 'AZ': 'arizona', 'AR': 'arkansas', 'CA': 'california', 'CO': 'colorado', 'CT': 'connecticut', 'DE': 'delaware', 'DC': 'district of columbia', 'FL': 'florida', 'GA': 'georgia', 'HI': 'hawaii', 'ID': 'idaho', 'IL': 'illinois', 'IN': 'indiana', 'IA': 'iowa', 'KS': 'kansas', 'KY': 'kentucky', 'LA': 'louisiana', 'ME': 'maine', 'MD': 'maryland', 'MA': 'massachusetts', 'MI': 'michigan', 'MN': 'minnesota', 'MS': 'mississippi', 'MO': 'missouri', 'MT': 'montana', 'NE': 'nebraska', 'NV': 'nevada', 'NH': 'new hampshire', 'NJ': 'new jersey', 'NM': 'new mexico', 'NY': 'new york', 'NC': 'north carolina', 'ND': 'north dakota', 'OH': 'ohio', 'OK': 'oklahoma', 'OR': 'oregon', 'PA': 'pennsylvania', 'RI': 'rhode island', 'SC': 'south carolina', 'SD': 'south dakota', 'TN': 'tennessee', 'TX': 'texas', 'UT': 'utah', 'VT': 'vermont', 'VA': 'virginia', 'WA': 'washington', 'WV': 'west virginia', 'WI': 'wisconsin', 'WY': 'wyoming', 'PR': 'puerto rico'}
 _NAME_TO_CODE = {v: k for k, v in US_STATES.items()}
