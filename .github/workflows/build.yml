@@ -1,0 +1,77 @@
+name: build
+on:
+  workflow_run:
+    workflows: [refresh]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      discover_minutes:
+        description: "Minutes to spend finding job boards (0 = skip)"
+        default: "120"
+permissions:
+  contents: write
+concurrency:
+  group: build
+  cancel-in-progress: false
+jobs:
+  build:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+      PRIVATE_REPO: ${{ vars.PRIVATE_REPO }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: restore state
+        run: |
+          if git fetch --depth=1 origin site 2>/dev/null; then
+            git show FETCH_HEAD:opt.db.gz | gunzip > opt.db
+          fi
+      - run: python -m optfinder load
+      - run: python -m optfinder seed --dir lists
+      - name: discover
+        env:
+          MIN: ${{ github.event.inputs.discover_minutes }}
+        run: |
+          MIN="${MIN:-120}"
+          if [ "$MIN" != "0" ]; then python -m optfinder discover --budget-minutes "$MIN"; fi
+      - name: ingest
+        run: |
+          git clone -q --depth 1 --branch data "https://github.com/${{ github.repository }}.git" /tmp/raw
+          python -m optfinder ingest --dir /tmp/raw
+      - name: export
+        run: |
+          python -m optfinder export --out /tmp/site
+          python -m optfinder report | tee /tmp/report.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: save
+        run: |
+          python -c "import sqlite3; c=sqlite3.connect('opt.db'); c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); c.execute('VACUUM'); c.close()"
+          gzip -c opt.db > /tmp/site/opt.db.gz
+          cd /tmp/site
+          git init -q -b site
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A && git commit -qm "site $(date -u +%FT%TZ)"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" site
+      - name: tell the private repo
+        if: ${{ env.PRIVATE_REPO_TOKEN != '' && env.PRIVATE_REPO != '' }}
+        run: |
+          curl -fsS -X POST -H "Authorization: Bearer $PRIVATE_REPO_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$PRIVATE_REPO/dispatches" -d '{"event_type":"site-data-ready"}'
+  notify:
+    needs: build
+    if: ${{ !cancelled() && needs.build.result != 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$WEBHOOK" ] || exit 0
+          curl -fsS -H "Content-Type: application/json" -d "{\"content\":\"build failed: $RUN\"}" "$WEBHOOK" || true
